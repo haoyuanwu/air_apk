@@ -1,0 +1,22 @@
+name: air_apk
+description: 适用于 Windows 和 macOS 的安卓无线安装助手，支持局域网发现、无线配对和 APK 安装。
+publish_to: none
+version: 1.0.0+1
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  file_selector: ^1.1.0
+  desktop_drop: ^0.8.4
+  url_launcher: ^6.3.3
+  archive: ^4.8.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
