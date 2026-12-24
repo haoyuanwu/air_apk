@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'connections.dart';
+import 'console.dart';
 import 'dialogs.dart';
 import 'session.dart';
 import 'style.dart';
@@ -38,6 +39,7 @@ class Home extends StatefulWidget {
 class _HomeState extends State<Home> {
   late final Session s = widget.session ?? Session();
   final connectionKey = GlobalKey();
+  bool consoleOpen = true;
   @override
   void initState() {
     super.initState();
@@ -116,6 +118,15 @@ class _HomeState extends State<Home> {
           ),
         ),
         const SizedBox(width: 12),
+        IconButton(
+          tooltip: consoleOpen ? '隐藏控制台' : '显示控制台',
+          onPressed: () => setState(() => consoleOpen = !consoleOpen),
+          icon: Icon(
+            Icons.terminal_rounded,
+            color: consoleOpen ? accent : muted,
+            size: 21,
+          ),
+        ),
         IconButton(
           tooltip: '连接指南',
           onPressed: () => explain(context),
@@ -235,6 +246,13 @@ class _HomeState extends State<Home> {
         children: [
           top(MediaQuery.sizeOf(context).width < 640),
           Expanded(child: LayoutBuilder(builder: (_, box) => content(box))),
+          if (consoleOpen)
+            SizedBox(
+              height: 280,
+              child: ShellConsole(
+                onClose: () => setState(() => consoleOpen = false),
+              ),
+            ),
           bottom(),
         ],
       ),
