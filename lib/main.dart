@@ -250,6 +250,8 @@ class _HomeState extends State<Home> {
             SizedBox(
               height: 280,
               child: ShellConsole(
+                adbPath: s.ready ? s.path : null,
+                deviceId: s.target?.id,
                 onClose: () => setState(() => consoleOpen = false),
               ),
             ),

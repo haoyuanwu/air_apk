@@ -1,15 +1,17 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'console_io.dart';
 import 'style.dart';
 
 /// Cross-platform embedded shell console (macOS / Windows).
 class ShellConsole extends StatefulWidget {
-  const ShellConsole({super.key, this.onClose});
+  const ShellConsole({super.key, this.adbPath, this.deviceId, this.onClose});
+  final String? adbPath;
+  final String? deviceId;
   final VoidCallback? onClose;
   @override
   State<ShellConsole> createState() => _ShellConsoleState();
@@ -19,9 +21,16 @@ class _ShellConsoleState extends State<ShellConsole> {
   final input = TextEditingController();
   final scroll = ScrollController();
   final focus = FocusNode();
+  final inputFocus = FocusNode();
   final lines = <_Line>[];
-  final history = <String>[];
+  final histories = <String?, List<String>>{};
+  String? device;
+  bool get remote => device != null;
+  bool get available => widget.adbPath != null && widget.deviceId != null;
+  bool get stale => remote && (!available || widget.deviceId != device);
+  List<String> get history => histories.putIfAbsent(device, () => []);
   int historyIndex = -1;
+  int generation = 0;
   Process? process;
   StreamSubscription<String>? outSub;
   StreamSubscription<String>? errSub;
@@ -44,6 +53,7 @@ class _ShellConsoleState extends State<ShellConsole> {
     input.dispose();
     scroll.dispose();
     focus.dispose();
+    inputFocus.dispose();
     super.dispose();
   }
 
@@ -64,6 +74,7 @@ class _ShellConsoleState extends State<ShellConsole> {
   }
 
   void _kill() {
+    generation++;
     outSub?.cancel();
     errSub?.cancel();
     outSub = null;
@@ -72,40 +83,72 @@ class _ShellConsoleState extends State<ShellConsole> {
     process = null;
   }
 
+  void _select(String? id) {
+    if (running || id == device) return;
+    setState(() {
+      device = id;
+      historyIndex = -1;
+    });
+    inputFocus.requestFocus();
+  }
+
   Future<void> run() async {
     final raw = input.text.trim();
     if (raw.isEmpty || running) return;
+    if (stale) {
+      _append('设备已断开或更换，请重新选择设备 Shell。', error: true);
+      return;
+    }
+    if (remote &&
+        RegExp(r'^adb(?:\.exe)?(?:\s|$)', caseSensitive: false).hasMatch(raw)) {
+      _append('设备 Shell 直接输入 Android 命令，无需添加 adb shell。', error: true);
+      return;
+    }
+    final current = ++generation;
+    final command = consoleCommand(
+      raw,
+      adbPath: widget.adbPath,
+      deviceId: device,
+    );
     input.clear();
     history.remove(raw);
     history.insert(0, raw);
     if (history.length > 100) history.removeLast();
     historyIndex = -1;
 
-    _append('\$ $raw', command: true);
+    _append('[${device ?? shellLabel}] \$ $raw', command: true);
     setState(() => running = true);
-
-    final executable = Platform.isWindows ? 'cmd.exe' : '/bin/sh';
-    final args = Platform.isWindows ? ['/c', raw] : ['-c', raw];
 
     try {
       final proc = await Process.start(
-        executable,
-        args,
-        workingDirectory: cwd,
-        environment: Platform.environment,
+        command.executable,
+        command.args,
+        workingDirectory: remote ? null : cwd,
         runInShell: false,
       );
+      if (!mounted || current != generation) {
+        proc.kill();
+        return;
+      }
       process = proc;
-      final decoder = const Utf8Decoder(allowMalformed: true);
-      outSub = proc.stdout
-          .transform(decoder)
-          .listen((chunk) => _emit(chunk, error: false));
-      errSub = proc.stderr
-          .transform(decoder)
-          .listen((chunk) => _emit(chunk, error: true));
-
-      final code = await proc.exitCode;
-      if (!mounted) return;
+      unawaited(proc.stdin.close().catchError((Object _) {}));
+      StreamSubscription<String> listen(Stream<List<int>> stream, bool error) =>
+          consoleLines(
+            stream,
+            localWindows: Platform.isWindows && !remote,
+          ).listen((line) {
+            if (current == generation) _append(line, error: error);
+          });
+      outSub = listen(proc.stdout, false);
+      errSub = listen(proc.stderr, true);
+      final (code, _, _) = await (
+        proc.exitCode,
+        outSub!.asFuture<void>(),
+        errSub!.asFuture<void>(),
+      ).wait;
+      if (!mounted || current != generation) return;
+      outSub = null;
+      errSub = null;
       setState(() {
         exitCode = code;
         running = false;
@@ -117,38 +160,10 @@ class _ShellConsoleState extends State<ShellConsole> {
         _append('进程退出，代码 0');
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || current != generation) return;
+      _kill();
       setState(() => running = false);
-      _append('无法启动命令：$e', error: true);
-    }
-  }
-
-  String _pending = '';
-  bool _pendingError = false;
-
-  void _emit(String chunk, {required bool error}) {
-    var data = chunk.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-    if (_pending.isNotEmpty && _pendingError != error && _pending.isNotEmpty) {
-      _append(_pending, error: _pendingError);
-      _pending = '';
-    }
-    if (_pending.isEmpty) _pendingError = error;
-    data = '$_pending$data';
-    _pending = '';
-    final parts = data.split('\n');
-    for (var i = 0; i < parts.length; i++) {
-      final part = parts[i];
-      final isLast = i == parts.length - 1;
-      if (isLast) {
-        if (part.isNotEmpty) {
-          _pending = part;
-          _pendingError = error;
-        }
-      } else if (part.isNotEmpty || i > 0) {
-        _append(part, error: error);
-      } else if (part.isEmpty) {
-        _append('', error: error);
-      }
+      _append('命令执行失败：$e', error: true);
     }
   }
 
@@ -242,7 +257,7 @@ class _ShellConsoleState extends State<ShellConsole> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _toolbar(mono),
+          LayoutBuilder(builder: (_, box) => _toolbar(box.maxWidth < 675)),
           Expanded(
             child: Container(
               width: double.infinity,
@@ -275,7 +290,31 @@ class _ShellConsoleState extends State<ShellConsole> {
     );
   }
 
-  Widget _toolbar(String mono) {
+  Widget _toolbar(bool narrow) {
+    Widget mode(
+      String text,
+      String hint,
+      bool selected,
+      VoidCallback? action,
+    ) => Tooltip(
+      message: hint,
+      child: TextButton(
+        onPressed: running ? null : action,
+        style: TextButton.styleFrom(
+          minimumSize: const Size(0, 29),
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          foregroundColor: selected
+              ? const Color(0xff7dffc8)
+              : const Color(0xffbbceda),
+          disabledForegroundColor: const Color(0xff7893a2),
+          backgroundColor: selected
+              ? const Color(0xff204449)
+              : Colors.transparent,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+        ),
+        child: Text(text, style: const TextStyle(fontSize: 12)),
+      ),
+    );
     return Container(
       height: 42,
       padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -285,40 +324,51 @@ class _ShellConsoleState extends State<ShellConsole> {
       ),
       child: Row(
         children: [
-          const Icon(Icons.terminal_rounded, size: 18, color: Color(0xff7dffc8)),
-          const SizedBox(width: 8),
-          const Text(
-            '命令控制台',
-            style: TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.w700,
-              fontSize: 13,
+          if (!narrow) ...[
+            const Icon(
+              Icons.terminal_rounded,
+              size: 18,
+              color: Color(0xff7dffc8),
             ),
-          ),
-          const SizedBox(width: 12),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(
-              color: const Color(0xff1e3444),
-              borderRadius: BorderRadius.circular(999),
+            const SizedBox(width: 8),
+            const Text(
+              '命令控制台',
+              style: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w700,
+                fontSize: 13,
+              ),
             ),
-            child: Text(
-              '$shellLabel · ${Platform.isWindows ? 'Windows' : 'macOS'}',
-              style: const TextStyle(color: Color(0xff9fb6c4), fontSize: 11),
-            ),
+            const SizedBox(width: 12),
+          ],
+          mode('本机', '使用 $shellLabel 在电脑上执行', !remote, () => _select(null)),
+          mode(
+            '设备 Shell',
+            available ? '在 ${widget.deviceId} 上执行' : '请先连接并选择设备',
+            remote && !stale,
+            available ? () => _select(widget.deviceId) : null,
           ),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              cwd,
-              style: const TextStyle(color: Color(0xff7f98a8), fontSize: 11),
+              stale ? '请重新选择设备' : device ?? '$shellLabel  ·  $cwd',
+              style: TextStyle(
+                color: stale
+                    ? const Color(0xffff8f8a)
+                    : const Color(0xff9fb6c4),
+                fontSize: 11,
+              ),
               overflow: TextOverflow.ellipsis,
             ),
           ),
-          TextButton(
-            onPressed: _pickCwd,
-            child: const Text('目录', style: TextStyle(color: Color(0xff9fded4))),
-          ),
+          if (!remote)
+            TextButton(
+              onPressed: _pickCwd,
+              child: const Text(
+                '目录',
+                style: TextStyle(color: Color(0xff9fded4)),
+              ),
+            ),
           TextButton(
             onPressed: running ? null : _clear,
             child: const Text('清空', style: TextStyle(color: Color(0xff9fded4))),
@@ -326,20 +376,38 @@ class _ShellConsoleState extends State<ShellConsole> {
           if (running)
             TextButton.icon(
               onPressed: _stop,
-              icon: const Icon(Icons.stop_rounded, size: 16, color: Color(0xffff8f8a)),
-              label: const Text('停止', style: TextStyle(color: Color(0xffff8f8a))),
+              icon: const Icon(
+                Icons.stop_rounded,
+                size: 16,
+                color: Color(0xffff8f8a),
+              ),
+              label: const Text(
+                '停止',
+                style: TextStyle(color: Color(0xffff8f8a)),
+              ),
             )
-          else
+          else if (!narrow)
             TextButton.icon(
-              onPressed: run,
-              icon: const Icon(Icons.play_arrow_rounded, size: 16, color: Color(0xff7dffc8)),
-              label: const Text('运行', style: TextStyle(color: Color(0xff7dffc8))),
+              onPressed: stale ? null : run,
+              icon: const Icon(
+                Icons.play_arrow_rounded,
+                size: 16,
+                color: Color(0xff7dffc8),
+              ),
+              label: const Text(
+                '运行',
+                style: TextStyle(color: Color(0xff7dffc8)),
+              ),
             ),
           if (widget.onClose != null)
             IconButton(
               tooltip: '关闭控制台',
               onPressed: widget.onClose,
-              icon: const Icon(Icons.close_rounded, size: 18, color: Color(0xff9fb6c4)),
+              icon: const Icon(
+                Icons.close_rounded,
+                size: 18,
+                color: Color(0xff9fb6c4),
+              ),
             ),
         ],
       ),
@@ -361,7 +429,7 @@ class _ShellConsoleState extends State<ShellConsole> {
           child: Row(
             children: [
               Text(
-                Platform.isWindows ? '>' : '\$',
+                !remote && Platform.isWindows ? '>' : '\$',
                 style: TextStyle(
                   fontFamily: mono,
                   color: const Color(0xff7dffc8),
@@ -373,7 +441,8 @@ class _ShellConsoleState extends State<ShellConsole> {
               Expanded(
                 child: TextField(
                   controller: input,
-                  enabled: !running,
+                  focusNode: inputFocus,
+                  enabled: !running && !stale,
                   autofocus: true,
                   enableSuggestions: false,
                   autocorrect: false,
@@ -385,10 +454,17 @@ class _ShellConsoleState extends State<ShellConsole> {
                   decoration: InputDecoration(
                     hintText: running
                         ? '命令执行中…'
+                        : stale
+                        ? '设备已断开或更换，请重新选择设备 Shell'
+                        : remote
+                        ? '输入 Android 命令，无需 adb shell 前缀'
                         : Platform.isWindows
-                            ? '输入 Windows 命令，回车执行'
-                            : '输入 shell 命令，回车执行',
-                    hintStyle: const TextStyle(color: Color(0xff6d8798), fontSize: 13),
+                        ? '输入 Windows 命令，回车执行'
+                        : '输入 shell 命令，回车执行',
+                    hintStyle: const TextStyle(
+                      color: Color(0xff6d8798),
+                      fontSize: 13,
+                    ),
                     filled: true,
                     fillColor: const Color(0xff0f1c26),
                     isDense: true,
@@ -414,7 +490,11 @@ class _ShellConsoleState extends State<ShellConsole> {
               ),
               const SizedBox(width: 10),
               FilledButton(
-                onPressed: running ? _stop : run,
+                onPressed: running
+                    ? _stop
+                    : stale
+                    ? null
+                    : run,
                 style: FilledButton.styleFrom(
                   backgroundColor: running ? errorColor : accent,
                   minimumSize: const Size(88, 42),

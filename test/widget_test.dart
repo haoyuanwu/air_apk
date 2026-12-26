@@ -168,6 +168,9 @@ void main() {
     t.view.physicalSize = const Size(1020, 720);
     addTearDown(t.view.reset);
     await t.pumpWidget(AirApp(session: s));
+    // The console starts expanded. Collapse it for the full-height install workflow.
+    await t.tap(find.byTooltip('隐藏控制台'));
+    await t.pumpAndSettle();
     await t.tap(find.text('手动输入'));
     await t.pumpAndSettle();
     s.nearby = parseServices(output);
@@ -186,6 +189,13 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('Smart watch'), findsWidgets);
     expect(find.text('50%'), findsOneWidget);
+    await t.tap(find.byTooltip('显示控制台'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('设备 Shell'));
+    await t.pumpAndSettle();
+    expect(find.text('输入 Android 命令，无需 adb shell 前缀'), findsOneWidget);
+    await t.tap(find.byTooltip('关闭控制台'));
+    await t.pumpAndSettle();
     await t.tap(find.text('详情'));
     await t.pumpAndSettle();
     expect(find.text('屏幕分辨率'), findsOneWidget);
